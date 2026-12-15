@@ -47,6 +47,18 @@ DEFAULT_POISSON_DEPTH = 9
 DEFAULT_VOXEL_FILL_DILATION = 1
 MAX_VOXEL_VOLUME_GRID_CELLS = 12000000
 
+# Preview display. Only the copies shown in Open3D windows are recoloured;
+# scans and exports keep their laser-luminance colours.
+PREVIEW_BACKGROUND_COLOR = (0.85, 0.85, 0.85)
+PREVIEW_HEIGHT_COLORMAP = "plasma"
+# Part of the colormap to use: the top of plasma is a pale yellow that
+# blends into a light background.
+PREVIEW_HEIGHT_COLORMAP_RANGE = (0.0, 0.9)
+# Height range mapped onto the colormap, as percentiles of all shown Z values,
+# so a few outlier points don't flatten the colours of everything else.
+PREVIEW_HEIGHT_PERCENTILES = (1.0, 99.0)
+PREVIEW_PERCENTILE_SAMPLE = 1000000
+
 
 @dataclass
 class HeightImageInfo:
@@ -395,16 +407,76 @@ def build_luminance_point_cloud(height_data, luminance_data, info, max_points):
 
 
 
+def _preview_height_values(geometry):
+    if isinstance(geometry, o3d.geometry.PointCloud):
+        return np.asarray(geometry.points)[:, 2]
+    if isinstance(geometry, o3d.geometry.TriangleMesh):
+        return np.asarray(geometry.vertices)[:, 2]
+    return None
+
+
+def height_to_preview_colors(z_values, z_low, z_high):
+    from matplotlib import colormaps
+
+    span = z_high - z_low
+    if span <= 1e-12:
+        t = np.full(len(z_values), 0.5)
+    else:
+        t = np.clip((np.asarray(z_values, dtype=np.float64) - z_low) / span,
+                    0.0, 1.0)
+    lo, hi = PREVIEW_HEIGHT_COLORMAP_RANGE
+    rgba = colormaps[PREVIEW_HEIGHT_COLORMAP](lo + (hi - lo) * t)
+    return np.ascontiguousarray(rgba[:, :3], dtype=np.float64)
+
+
+def style_preview_geometries(geometries):
+    """Return display copies of point clouds and meshes coloured by height.
+
+    All geometries share one height range, so the same Z gets the same colour
+    in every overlaid scan. Line sets and None entries are passed through.
+    """
+
+    heights = []
+    for geometry in geometries:
+        z_values = _preview_height_values(geometry)
+        if z_values is not None and len(z_values) > 0:
+            heights.append(z_values)
+    if not heights:
+        return list(geometries)
+
+    all_heights = np.concatenate(heights)
+    if len(all_heights) > PREVIEW_PERCENTILE_SAMPLE:
+        stride = int(np.ceil(len(all_heights) / PREVIEW_PERCENTILE_SAMPLE))
+        all_heights = all_heights[::stride]
+    z_low, z_high = np.percentile(all_heights, PREVIEW_HEIGHT_PERCENTILES)
+
+    styled = []
+    for geometry in geometries:
+        z_values = _preview_height_values(geometry)
+        if z_values is None or len(z_values) == 0:
+            styled.append(geometry)
+            continue
+        display = copy.deepcopy(geometry)
+        colors = o3d.utility.Vector3dVector(
+            height_to_preview_colors(z_values, z_low, z_high))
+        if isinstance(display, o3d.geometry.PointCloud):
+            display.colors = colors
+        else:
+            display.vertex_colors = colors
+        styled.append(display)
+    return styled
+
+
 def show_geometries_styled(geometries, window_name, point_size=1.0):
-    """Display Open3D geometries with the same dark point-cloud style."""
+    """Display Open3D geometries coloured by height on a light background."""
 
     vis = o3d.visualization.Visualizer()
     vis.create_window(window_name=window_name, width=1280, height=800)
     try:
-        for geometry in geometries:
+        for geometry in style_preview_geometries(geometries):
             vis.add_geometry(geometry)
         render_options = vis.get_render_option()
-        render_options.background_color = np.asarray([0.0, 0.0, 0.0])
+        render_options.background_color = np.asarray(PREVIEW_BACKGROUND_COLOR)
         render_options.point_size = point_size
         try:
             render_options.show_coordinate_frame = True
@@ -453,7 +525,7 @@ def run_pick_points_cli(input_path, output_path, window_name, left, top):
     try:
         vis.add_geometry(pcd)
         render_options = vis.get_render_option()
-        render_options.background_color = np.asarray([0.0, 0.0, 0.0])
+        render_options.background_color = np.asarray(PREVIEW_BACKGROUND_COLOR)
         render_options.point_size = 3.0
         try:
             render_options.show_coordinate_frame = True
@@ -473,7 +545,9 @@ def run_pick_points_cli(input_path, output_path, window_name, left, top):
 def start_pick_process(pcd, temp_dir, role, title, left, top):
     input_path = os.path.join(temp_dir, "%s.ply" % role)
     output_path = os.path.join(temp_dir, "%s_picks.json" % role)
-    if not o3d.io.write_point_cloud(input_path, pcd):
+    # Recolouring keeps the point order, so picked indices still match pcd.
+    display_pcd = style_preview_geometries([pcd])[0]
+    if not o3d.io.write_point_cloud(input_path, display_pcd):
         raise RuntimeError("Failed to write temporary point cloud for %s." % role)
 
     command = [
@@ -1271,7 +1345,7 @@ def run_cleanup_preview_cli(command_dir, window_name, point_size):
     last_sequence = None
     try:
         render_options = vis.get_render_option()
-        render_options.background_color = np.asarray([0.0, 0.0, 0.0])
+        render_options.background_color = np.asarray(PREVIEW_BACKGROUND_COLOR)
         render_options.point_size = point_size
         try:
             render_options.show_coordinate_frame = True
@@ -1382,9 +1456,9 @@ class LiveOpen3DPreview:
 
         self.sequence += 1
         records = []
+        geometries = style_preview_geometries(
+            [geometry for geometry in geometries if geometry is not None])
         for index, geometry in enumerate(geometries):
-            if geometry is None:
-                continue
             records.append(write_preview_geometry_record(
                 geometry,
                 self.temp_dir.name,
@@ -1806,7 +1880,7 @@ class CleanupEditor(tk.Toplevel):
             max_bound,
             keep_inside=keep_inside,
             rotation_degrees=rotation_degrees)
-        color = [0.2, 0.9, 0.25] if keep_inside else [1.0, 0.25, 0.15]
+        color = [0.0, 0.55, 0.1] if keep_inside else [0.9, 0.1, 0.05]
         overlay = make_box_overlay(min_bound, max_bound, color, rotation_degrees)
         return label, result, overlay
 
