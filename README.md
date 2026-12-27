@@ -12,7 +12,7 @@ Python tools for KEYENCE 3D laser profiling.
 Install Git and 64-bit Python 3.11 with Tkinter. Clone the repository in PowerShell, then create your own virtual environment.
 
 ```powershell
-git clone https://github.com/JonasLannoo/keyence_3D_profiler.git
+git clone https://github.com/AI-assisted-projects/keyence_3D_profiler.git
 cd keyence_3D_profiler
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
