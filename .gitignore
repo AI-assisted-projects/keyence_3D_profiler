@@ -6,12 +6,13 @@ __pycache__/
 .vscode/
 .idea/
 
-# Local KEYENCE SDKs
+# Local KEYENCE SDKs & vendor manuals
 /PYTHON/LJSwrap.py
 /PYTHON/libljscom.so
 /PYTHON/rotation_scan/vendor/ljx/*
 !/PYTHON/rotation_scan/vendor/ljx/README.md
 *.dll
+AS_*_LJ-S8000_*.pdf
 
 # Local acquisition and derived data
 diagnostics/

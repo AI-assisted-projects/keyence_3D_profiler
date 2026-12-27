@@ -1,8 +1,7 @@
-﻿# -*- coding: 'unicode' -*-
+# -*- coding: 'unicode' -*-
 # Multi-scan acquisition, registration, and volume estimation for KEYENCE LJ-S.
 
 import copy
-import ctypes
 import json
 import os
 import queue
@@ -13,10 +12,17 @@ import threading
 import time
 import tkinter as tk
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-import LJSwrap
 import numpy as np
+
+from ljs_core.device import LJSScanAcquirerCore
+from ljs_core.geometry import grid_to_points_and_luminance
+from ljs_core.models import HeightImageInfo, RawScan
+from ljs_core.qc import compute_scan_qc
+from ljs_core.session import SessionStore
 
 try:
     import open3d as o3d
@@ -39,7 +45,8 @@ USE_EXTERNAL_TRIGGER = False
 USE_IMAGE_FILTER = False
 
 # Processing defaults. Tune these for your part size and scanner resolution.
-DEFAULT_MAX_POINTS_PER_SCAN = 10000000
+# 11,000,000 > 3200 x 3200 (10.24M) so LJ-S320 frames are never silently decimated.
+DEFAULT_MAX_POINTS_PER_SCAN = 11000000
 DEFAULT_REGISTRATION_VOXEL_MM = 0.20
 DEFAULT_MERGE_VOXEL_MM = 0.05
 DEFAULT_VOLUME_VOXEL_MM = 0.10
@@ -47,17 +54,17 @@ DEFAULT_POISSON_DEPTH = 9
 DEFAULT_VOXEL_FILL_DILATION = 1
 MAX_VOXEL_VOLUME_GRID_CELLS = 12000000
 
-
-@dataclass
-class HeightImageInfo:
-    xsize: int
-    ysize: int
-    luminance_output: int
-    n_x_start: int
-    n_y_start: int
-    pitch_x: int
-    pitch_y: int
-    pitch_z: int
+# Preview display. Only the copies shown in Open3D windows are recoloured;
+# scans and exports keep their laser-luminance colours.
+PREVIEW_BACKGROUND_COLOR = (0.85, 0.85, 0.85)
+PREVIEW_HEIGHT_COLORMAP = "plasma"
+# Part of the colormap to use: the top of plasma is a pale yellow that
+# blends into a light background.
+PREVIEW_HEIGHT_COLORMAP_RANGE = (0.0, 0.9)
+# Height range mapped onto the colormap, as percentiles of all shown Z values,
+# so a few outlier points don't flatten the colours of everything else.
+PREVIEW_HEIGHT_PERCENTILES = (1.0, 99.0)
+PREVIEW_PERCENTILE_SAMPLE = 1000000
 
 
 @dataclass
@@ -68,6 +75,9 @@ class ScanResult:
     source_points: int
     rendered_points: int
     processing_timeout: bool
+    raw: RawScan = None
+    sample_stride: int = 1
+    saved_ref: object = None
 
 
 @dataclass
@@ -120,6 +130,8 @@ class WorkspaceItem:
 
 
 class LJSScanAcquirer:
+    """Thin GUI wrapper around ljs_core.device.LJSScanAcquirerCore."""
+
     def __init__(self,
                  device_id=DEVICE_ID,
                  ip_address=IP_ADDRESS,
@@ -129,282 +141,141 @@ class LJSScanAcquirer:
                  timeout_sec=TIMEOUT_SEC,
                  use_external_trigger=USE_EXTERNAL_TRIGGER,
                  use_image_filter=USE_IMAGE_FILTER):
-        self.device_id = device_id
-        self.ip_address = ip_address
-        self.command_port = command_port
-        self.high_speed_port = high_speed_port
-        self.interpolate_yline = interpolate_yline
-        self.timeout_sec = timeout_sec
-        self.use_external_trigger = use_external_trigger
-        self.use_image_filter = use_image_filter
+        self.core = LJSScanAcquirerCore(
+            device_id=device_id,
+            ip_address=ip_address,
+            command_port=command_port,
+            high_speed_port=high_speed_port,
+            interpolate_yline=interpolate_yline,
+            timeout_sec=timeout_sec,
+            use_external_trigger=use_external_trigger,
+            use_image_filter=use_image_filter,
+        )
 
-        self.image_available = False
-        self.acquisition_timeout = False
-        self.processing_timeout = False
-        self.close_complete = False
-        self.height = None
-        self.luminance = None
-        self.ysize_acquired = 0
-        self._callback_ref = LJSwrap.LJS8IF_CALLBACK_SIMPLE_ARRAY(
-            self._callback_simple_array)
-
-    def acquire(self, scan_index, max_points_per_scan):
-        if self.interpolate_yline < 1 or self.interpolate_yline > 8:
-            raise ValueError("INTERPOLATE_YLINE must be between 1 and 8.")
-
-        ethernet_config = LJSwrap.LJS8IF_ETHERNET_CONFIG()
-        for idx, value in enumerate(self.ip_address):
-            ethernet_config.abyIpAddress[idx] = value
-        ethernet_config.wPortNo = self.command_port
-
-        library_initialized = False
-        high_speed_initialized = False
-        high_speed_started = False
-        communication_open = False
-        profinfo = LJSwrap.LJS8IF_HEIGHT_IMAGE_INFO()
-
-        try:
-            if 'LJS8IF_Initialize' in dir(LJSwrap):
-                self._raise_if_error(
-                    LJSwrap.LJS8IF_Initialize(),
-                    'LJS8IF_Initialize')
-                library_initialized = True
-
-            self._raise_if_error(
-                LJSwrap.LJS8IF_EthernetOpen(self.device_id, ethernet_config),
-                'LJS8IF_EthernetOpen')
-            communication_open = True
-
-            self._raise_if_error(
-                LJSwrap.LJS8IF_InitializeHighSpeedDataCommunicationSimpleArray(
-                    self.device_id,
-                    ethernet_config,
-                    self.high_speed_port,
-                    self._callback_ref,
-                    0),
-                'LJS8IF_InitializeHighSpeedDataCommunicationSimpleArray')
-            high_speed_initialized = True
-
-            req = LJSwrap.LJS8IF_HIGH_SPEED_PRE_START_REQ()
-            req.bySendPosition = 2
-            self._raise_if_error(
-                LJSwrap.LJS8IF_PreStartHighSpeedDataCommunication(
-                    self.device_id,
-                    req,
-                    self.use_image_filter,
-                    profinfo),
-                'LJS8IF_PreStartHighSpeedDataCommunication')
-
-            self.image_available = False
-            self.acquisition_timeout = False
-            self.processing_timeout = False
-            self.close_complete = False
-            self.height = None
-            self.luminance = None
-            self.ysize_acquired = 0
-
-            self._raise_if_error(
-                LJSwrap.LJS8IF_StartHighSpeedDataCommunication(self.device_id),
-                'LJS8IF_StartHighSpeedDataCommunication')
-            high_speed_started = True
-
-            wait_trigger_sec = 0.0
-            if not self.use_external_trigger:
-                wait_trigger_sec = self._wait_until_trigger_ready()
-                self._raise_if_error(
-                    LJSwrap.LJS8IF_Trigger(self.device_id),
-                    'LJS8IF_Trigger')
-
-            self._wait_until_image_available(wait_trigger_sec)
-            if not self.image_available:
-                raise TimeoutError("Image acquisition timed out.")
-
-            info, height, luminance = self._prepare_acquired_arrays(profinfo)
-            pcd, source_points, rendered_points = build_luminance_point_cloud(
-                height,
-                luminance,
-                info,
-                max_points=max_points_per_scan)
-
-            return ScanResult(
-                index=scan_index,
-                point_cloud=pcd,
-                info=info,
-                source_points=source_points,
-                rendered_points=rendered_points,
-                processing_timeout=self.processing_timeout)
-
-        finally:
-            if high_speed_started:
-                LJSwrap.LJS8IF_StopHighSpeedDataCommunication(self.device_id)
-                self._wait_until_high_speed_close()
-            if high_speed_initialized:
-                LJSwrap.LJS8IF_FinalizeHighSpeedDataCommunication(
-                    self.device_id)
-            if communication_open:
-                LJSwrap.LJS8IF_CommunicationClose(self.device_id)
-            if library_initialized and 'LJS8IF_Finalize' in dir(LJSwrap):
-                LJSwrap.LJS8IF_Finalize()
-
-    @staticmethod
-    def _raise_if_error(result, function_name):
-        if result != 0:
-            raise RuntimeError("%s failed: %s" % (function_name, hex(result)))
-
-    def _wait_until_trigger_ready(self):
-        status = ctypes.c_ushort()
-        start_time = time.time()
-        while True:
-            LJSwrap.LJS8IF_GetAttentionStatus(self.device_id, status)
-            if status.value & TRG_READY:
-                return time.time() - start_time
-            elapsed = time.time() - start_time
-            if elapsed > self.timeout_sec:
-                raise TimeoutError("Timed out waiting for trigger-ready status.")
-            time.sleep(0.01)
-
-    def _wait_until_image_available(self, wait_trigger_sec):
-        start_time = time.time()
-        remaining = max(0.1, self.timeout_sec - wait_trigger_sec)
-        while True:
-            if self.image_available:
-                return
-            if time.time() - start_time > remaining:
-                self.acquisition_timeout = True
-                return
-            time.sleep(0.01)
-
-    def _wait_until_high_speed_close(self):
-        start_time = time.time()
-        while True:
-            if self.close_complete:
-                return
-            if time.time() - start_time > self.timeout_sec:
-                return
-            time.sleep(0.01)
-
-    def _prepare_acquired_arrays(self, profinfo):
-        if self.height is None:
-            raise RuntimeError("No height data was acquired.")
-
-        xsize = int(profinfo.wXPointNum)
-        ysize = int(self.ysize_acquired or profinfo.wYLineNum)
-        count = xsize * ysize
-        height = self.height[:count].reshape(ysize, xsize)
-
-        if self.luminance is None or len(self.luminance) < count:
-            luminance = np.full((ysize, xsize), 192, dtype=np.uint8)
-        else:
-            luminance = self.luminance[:count].reshape(ysize, xsize)
-
-        pitch_y = int(profinfo.dwPitchY)
-        if self.interpolate_yline > 1:
-            height = np.repeat(height, self.interpolate_yline, axis=0)
-            luminance = np.repeat(luminance, self.interpolate_yline, axis=0)
-            ysize *= self.interpolate_yline
-            pitch_y = int(pitch_y / self.interpolate_yline)
-
-        info = HeightImageInfo(
-            xsize=xsize,
-            ysize=ysize,
-            luminance_output=int(profinfo.byLuminanceOutput),
-            n_x_start=int(profinfo.nXStart),
-            n_y_start=int(profinfo.nYStart),
-            pitch_x=int(profinfo.dwPitchX),
-            pitch_y=pitch_y,
-            pitch_z=int(profinfo.dwPitchZ))
-        return info, height.reshape(-1), luminance.reshape(-1)
-
-    def _callback_simple_array(self,
-                               p_header,
-                               p_height,
-                               p_lumi,
-                               luminance_enable,
-                               xpointnum,
-                               profnum,
-                               notify,
-                               user):
-        if notify in (0, 0x10000):
-            if profnum != 0:
-                if not self.image_available and not self.acquisition_timeout:
-                    count = int(xpointnum * profnum)
-                    self.processing_timeout = (
-                        p_header.contents.byProcTimeout > 0)
-                    self.height = np.ctypeslib.as_array(
-                        p_height,
-                        shape=(count,)).copy()
-                    if luminance_enable == 1 and bool(p_lumi):
-                        self.luminance = np.ctypeslib.as_array(
-                            p_lumi,
-                            shape=(count,)).copy()
-                    else:
-                        self.luminance = np.full(count, 192, dtype=np.uint8)
-                    self.ysize_acquired = int(profnum)
-                    self.image_available = True
-
-        if notify == 1:
-            self.close_complete = True
-        return
+    def acquire(self, scan_index, max_points_per_scan, tags=None):
+        raw_scan = self.core.acquire_raw(tags=tags)
+        pcd, source_points, rendered_points, sample_stride = (
+            build_luminance_point_cloud(
+                raw_scan.height_raw,
+                raw_scan.luminance_raw,
+                raw_scan.info,
+                max_points=max_points_per_scan,
+            )
+        )
+        return ScanResult(
+            index=scan_index,
+            point_cloud=pcd,
+            info=raw_scan.info,
+            source_points=source_points,
+            rendered_points=rendered_points,
+            processing_timeout=raw_scan.acq.processing_timeout,
+            raw=raw_scan,
+            sample_stride=sample_stride,
+        )
 
 
 def build_luminance_point_cloud(height_data, luminance_data, info, max_points):
-    z_raw = np.asarray(height_data, dtype=np.uint16).reshape(
-        info.ysize, info.xsize)
-    lumi_raw = np.asarray(luminance_data, dtype=np.uint8).reshape(
-        info.ysize, info.xsize)
+    points, lumi_norm, source_points, rendered_points, sample_stride = (
+        grid_to_points_and_luminance(
+            height_data,
+            luminance_data,
+            info,
+            max_points=max_points,
+        )
+    )
+    if lumi_norm is None:
+        # Display-only neutral gray when controller luminance output is disabled;
+        # RawScan.acq.luminance_valid preserves the truth.
+        lumi_norm = np.full(len(points), 0.75, dtype=np.float64)
 
-    valid = z_raw != 0
-    source_points = int(np.count_nonzero(valid))
-    if source_points == 0:
-        raise RuntimeError("The scan contains no valid height points.")
-
-    if max_points and max_points > 0:
-        sample_stride = max(1, int(np.ceil(np.sqrt(source_points / max_points))))
-    else:
-        sample_stride = 1
-
-    if sample_stride > 1:
-        z_raw = z_raw[::sample_stride, ::sample_stride]
-        lumi_raw = lumi_raw[::sample_stride, ::sample_stride]
-        valid = z_raw != 0
-
-    x_index = np.arange(info.xsize, dtype=np.float32)[::sample_stride]
-    y_index = np.arange(info.ysize, dtype=np.float32)[::sample_stride]
-    x_mm = (info.n_x_start + info.pitch_x * x_index) / 100000.0
-    y_mm = (info.n_y_start + info.pitch_y * y_index) / 100000.0
-
-    y_pos, x_pos = np.nonzero(valid)
-    z_points = ((z_raw[valid].astype(np.float32) - 32768.0)
-                * info.pitch_z / 100000.0)
-
-    points = np.empty((len(z_points), 3), dtype=np.float64)
-    points[:, 0] = x_mm[x_pos]
-    points[:, 1] = y_mm[y_pos]
-    points[:, 2] = z_points
-
-    luminance = lumi_raw[valid].astype(np.float64) / 255.0
-    colors = np.empty((len(luminance), 3), dtype=np.float64)
-    colors[:, 0] = luminance
-    colors[:, 1] = luminance
-    colors[:, 2] = luminance
+    colors = np.empty((len(lumi_norm), 3), dtype=np.float64)
+    colors[:, 0] = lumi_norm
+    colors[:, 1] = lumi_norm
+    colors[:, 2] = lumi_norm
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(points)
     pcd.colors = o3d.utility.Vector3dVector(colors)
-    return pcd, source_points, len(z_points)
+    return pcd, source_points, rendered_points, sample_stride
 
 
 
-def show_geometries_styled(geometries, window_name, point_size=1.0):
-    """Display Open3D geometries with the same dark point-cloud style."""
+def _preview_height_values(geometry):
+    if isinstance(geometry, o3d.geometry.PointCloud):
+        return np.asarray(geometry.points)[:, 2]
+    if isinstance(geometry, o3d.geometry.TriangleMesh):
+        return np.asarray(geometry.vertices)[:, 2]
+    return None
+
+
+def height_to_preview_colors(z_values, z_low, z_high):
+    from matplotlib import colormaps
+
+    span = z_high - z_low
+    if span <= 1e-12:
+        t = np.full(len(z_values), 0.5)
+    else:
+        t = np.clip((np.asarray(z_values, dtype=np.float64) - z_low) / span,
+                    0.0, 1.0)
+    lo, hi = PREVIEW_HEIGHT_COLORMAP_RANGE
+    rgba = colormaps[PREVIEW_HEIGHT_COLORMAP](lo + (hi - lo) * t)
+    return np.ascontiguousarray(rgba[:, :3], dtype=np.float64)
+
+
+def style_preview_geometries(geometries):
+    """Return display copies of point clouds and meshes coloured by height.
+
+    All geometries share one height range, so the same Z gets the same colour
+    in every overlaid scan. Line sets and None entries are passed through.
+    """
+
+    heights = []
+    for geometry in geometries:
+        z_values = _preview_height_values(geometry)
+        if z_values is not None and len(z_values) > 0:
+            heights.append(z_values)
+    if not heights:
+        return list(geometries)
+
+    all_heights = np.concatenate(heights)
+    if len(all_heights) > PREVIEW_PERCENTILE_SAMPLE:
+        stride = int(np.ceil(len(all_heights) / PREVIEW_PERCENTILE_SAMPLE))
+        all_heights = all_heights[::stride]
+    z_low, z_high = np.percentile(all_heights, PREVIEW_HEIGHT_PERCENTILES)
+
+    styled = []
+    for geometry in geometries:
+        z_values = _preview_height_values(geometry)
+        if z_values is None or len(z_values) == 0:
+            styled.append(geometry)
+            continue
+        display = copy.deepcopy(geometry)
+        colors = o3d.utility.Vector3dVector(
+            height_to_preview_colors(z_values, z_low, z_high))
+        if isinstance(display, o3d.geometry.PointCloud):
+            display.colors = colors
+        else:
+            display.vertex_colors = colors
+        styled.append(display)
+    return styled
+
+
+def show_geometries_styled(geometries, window_name, point_size=1.0, color_mode="height"):
+    """Display Open3D geometries coloured by height or stored laser luminance."""
 
     vis = o3d.visualization.Visualizer()
     vis.create_window(window_name=window_name, width=1280, height=800)
     try:
-        for geometry in geometries:
+        if color_mode == "luminance":
+            display_geoms = geometries
+            bg_color = (0.12, 0.12, 0.12)
+        else:
+            display_geoms = style_preview_geometries(geometries)
+            bg_color = PREVIEW_BACKGROUND_COLOR
+        for geometry in display_geoms:
             vis.add_geometry(geometry)
         render_options = vis.get_render_option()
-        render_options.background_color = np.asarray([0.0, 0.0, 0.0])
+        render_options.background_color = np.asarray(bg_color)
         render_options.point_size = point_size
         try:
             render_options.show_coordinate_frame = True
@@ -453,7 +324,7 @@ def run_pick_points_cli(input_path, output_path, window_name, left, top):
     try:
         vis.add_geometry(pcd)
         render_options = vis.get_render_option()
-        render_options.background_color = np.asarray([0.0, 0.0, 0.0])
+        render_options.background_color = np.asarray(PREVIEW_BACKGROUND_COLOR)
         render_options.point_size = 3.0
         try:
             render_options.show_coordinate_frame = True
@@ -473,7 +344,9 @@ def run_pick_points_cli(input_path, output_path, window_name, left, top):
 def start_pick_process(pcd, temp_dir, role, title, left, top):
     input_path = os.path.join(temp_dir, "%s.ply" % role)
     output_path = os.path.join(temp_dir, "%s_picks.json" % role)
-    if not o3d.io.write_point_cloud(input_path, pcd):
+    # Recolouring keeps the point order, so picked indices still match pcd.
+    display_pcd = style_preview_geometries([pcd])[0]
+    if not o3d.io.write_point_cloud(input_path, display_pcd):
         raise RuntimeError("Failed to write temporary point cloud for %s." % role)
 
     command = [
@@ -1271,7 +1144,7 @@ def run_cleanup_preview_cli(command_dir, window_name, point_size):
     last_sequence = None
     try:
         render_options = vis.get_render_option()
-        render_options.background_color = np.asarray([0.0, 0.0, 0.0])
+        render_options.background_color = np.asarray(PREVIEW_BACKGROUND_COLOR)
         render_options.point_size = point_size
         try:
             render_options.show_coordinate_frame = True
@@ -1382,9 +1255,9 @@ class LiveOpen3DPreview:
 
         self.sequence += 1
         records = []
+        geometries = style_preview_geometries(
+            [geometry for geometry in geometries if geometry is not None])
         for index, geometry in enumerate(geometries):
-            if geometry is None:
-                continue
             records.append(write_preview_geometry_record(
                 geometry,
                 self.temp_dir.name,
@@ -1806,7 +1679,7 @@ class CleanupEditor(tk.Toplevel):
             max_bound,
             keep_inside=keep_inside,
             rotation_degrees=rotation_degrees)
-        color = [0.2, 0.9, 0.25] if keep_inside else [1.0, 0.25, 0.15]
+        color = [0.0, 0.55, 0.1] if keep_inside else [0.9, 0.1, 0.05]
         overlay = make_box_overlay(min_bound, max_bound, color, rotation_degrees)
         return label, result, overlay
 
@@ -2091,6 +1964,14 @@ class MultiScanVolumeApp(tk.Tk):
         self.voxel_fill_dilation_var = tk.StringVar(
             value=str(DEFAULT_VOXEL_FILL_DILATION))
         self.manual_alignment_var = tk.BooleanVar(value=False)
+        self.preview_color_var = tk.StringVar(value="height")
+        default_session = (
+            Path(__file__).resolve().parents[2]
+            / "data" / "raw"
+            / ("%s_LJS320_gui" % datetime.now().strftime("%Y%m%d"))
+        )
+        self.autosave_raw_var = tk.BooleanVar(value=True)
+        self.session_dir_var = tk.StringVar(value=str(default_session))
         self.item_count_var = tk.StringVar(value="Items: 0")
         self.status_var = tk.StringVar(value="Ready")
 
@@ -2118,6 +1999,35 @@ class MultiScanVolumeApp(tk.Tk):
             text="Manual 3-point alignment before ICP",
             variable=self.manual_alignment_var)
         self.manual_alignment_check.pack(side=tk.LEFT)
+
+        ttk.Label(options, text="   Preview:").pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            options,
+            text="Height",
+            variable=self.preview_color_var,
+            value="height",
+        ).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Radiobutton(
+            options,
+            text="Luminance",
+            variable=self.preview_color_var,
+            value="luminance",
+        ).pack(side=tk.LEFT, padx=(4, 12))
+
+        self.autosave_raw_check = ttk.Checkbutton(
+            options,
+            text="Auto-save raw (.npz + QC):",
+            variable=self.autosave_raw_var,
+        )
+        self.autosave_raw_check.pack(side=tk.LEFT)
+        ttk.Entry(options, textvariable=self.session_dir_var, width=34).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4)
+        )
+        ttk.Button(
+            options,
+            text="Browse...",
+            command=self._choose_session_dir,
+        ).pack(side=tk.LEFT)
 
         workspace = ttk.LabelFrame(root, text="Scans, merged point clouds, and meshes", padding=8)
         workspace.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
@@ -2214,6 +2124,14 @@ class MultiScanVolumeApp(tk.Tk):
         ttk.Entry(frame, textvariable=variable, width=18).pack(fill=tk.X)
         parent.columnconfigure(column, weight=1)
 
+    def _choose_session_dir(self):
+        chosen = filedialog.askdirectory(
+            title="Select raw LJ-S session directory",
+            initialdir=self.session_dir_var.get() or None,
+        )
+        if chosen:
+            self.session_dir_var.set(chosen)
+
     def acquire_scan(self):
         if self.busy:
             return
@@ -2226,14 +2144,25 @@ class MultiScanVolumeApp(tk.Tk):
             messagebox.showerror("Invalid setting", str(err))
             return
 
+        autosave = bool(self.autosave_raw_var.get())
+        session_dir = self.session_dir_var.get().strip()
         scan_index = self._next_scan_number()
         self._run_worker(
             "Acquiring scan %i..." % scan_index,
-            lambda: self._acquire_scan_worker(scan_index, max_points))
+            lambda: self._acquire_scan_worker(
+                scan_index, max_points, autosave, session_dir))
 
-    def _acquire_scan_worker(self, scan_index, max_points):
+    def _acquire_scan_worker(self, scan_index, max_points, autosave, session_dir):
         acquirer = LJSScanAcquirer()
-        scan = acquirer.acquire(scan_index, max_points)
+        scan = acquirer.acquire(
+            scan_index,
+            max_points,
+            tags={"scenario": "gui", "sample_id": "gui_scan_%i" % scan_index},
+        )
+        if autosave and session_dir and scan.raw is not None:
+            store = SessionStore(session_dir)
+            qc = compute_scan_qc(scan.raw)
+            scan.saved_ref = store.save_scan(scan.raw, qc=qc, write_quicklook=True)
         self.events.put(("scan", scan))
 
     def import_file(self):
@@ -2537,10 +2466,12 @@ class MultiScanVolumeApp(tk.Tk):
             messagebox.showinfo("No selection", "Select one or more items to preview.")
             return
         geometries = [copy.deepcopy(item.geometry) for item in selected]
+        color_mode = self.preview_color_var.get()
         show_geometries_styled(
             geometries,
-            "Selected LJ-S Items",
-            point_size=1.0)
+            "Selected LJ-S Items (%s)" % color_mode,
+            point_size=1.0,
+            color_mode=color_mode)
 
     def cleanup_selected(self):
         if self.busy:
@@ -2663,6 +2594,24 @@ class MultiScanVolumeApp(tk.Tk):
             self.log("Added %s: %i stored points." % (
                 item.name,
                 len(scan.point_cloud.points)))
+            if scan.sample_stride > 1:
+                self.log(
+                    "WARNING: Point cloud decimated by %ix (%i -> %i pts); "
+                    "increase Max points/scan for full 100 um pitch." % (
+                        scan.sample_stride,
+                        scan.source_points,
+                        scan.rendered_points))
+            if scan.raw is not None and not scan.raw.acq.luminance_valid:
+                self.log(
+                    "WARNING: Controller luminance output is DISABLED "
+                    "(display uses neutral gray fallback).")
+            if scan.saved_ref is not None:
+                self.log("Auto-saved lossless raw scan %s: %s" % (
+                    scan.saved_ref.scan_id,
+                    scan.saved_ref.npz_path))
+                if scan.saved_ref.qc.get("warnings"):
+                    self.log("QC warnings: %s" % "; ".join(
+                        scan.saved_ref.qc["warnings"]))
         elif kind == "merged_item":
             target_item, source_item, merged, steps = event[1:]
             item = self._add_merged_item(target_item, source_item, merged, steps)
